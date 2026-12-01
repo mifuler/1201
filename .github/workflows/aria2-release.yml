@@ -1,0 +1,149 @@
+name: Aria2 download to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: '单个 HTTP/HTTPS URL（留空则读取根目录 down.txt）'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aria2 p7zip-full
+
+      - name: Prepare URL list
+        env:
+          INPUT_URL: ${{ inputs.url }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          single = os.environ.get("INPUT_URL", "").strip()
+          lines = [single] if single else Path("down.txt").read_text(encoding="utf-8-sig").splitlines()
+          urls = []
+          for line in lines:
+              url = line.strip()
+              if not url or url.startswith("#"):
+                  continue
+              parsed = urlsplit(url)
+              if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname or any(c.isspace() for c in url):
+                  raise SystemExit("Invalid HTTP/HTTPS URL in input")
+              urls.append(url)
+          if not urls:
+              raise SystemExit("No download URLs provided")
+          Path(os.environ["RUNNER_TEMP"], "urls.txt").write_text("\n".join(urls) + "\n", encoding="utf-8")
+          print(f"Download tasks: {len(urls)}")
+          PY
+
+      - name: Download
+        run: |
+          mkdir -p "$RUNNER_TEMP/downloads" "$RUNNER_TEMP/assets"
+          aria2c --input-file="$RUNNER_TEMP/urls.txt" \
+            --dir="$RUNNER_TEMP/downloads" \
+            --max-concurrent-downloads=4 \
+            --max-connection-per-server=16 --split=16 --min-split-size=1M \
+            --max-tries=5 --retry-wait=5 --connect-timeout=30 --timeout=60 \
+            --continue=true --auto-file-renaming=true --allow-overwrite=false \
+            --follow-torrent=false --follow-metalink=false \
+            --file-allocation=none --summary-interval=30
+
+      - name: Prepare Release assets
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          downloads = root / "downloads"
+          assets = root / "assets"
+          limit = 2 * 1024**3
+          files = sorted(p for p in downloads.iterdir() if p.is_file() and not p.is_symlink())
+          if not files or any(p.name.endswith(".aria2") for p in files):
+              raise SystemExit("No completed downloads, or unfinished downloads remain")
+
+          used = set()
+          def unique_name(name):
+              safe = re.sub(r"[^A-Za-z0-9._-]", "_", name).strip(".")
+              if not safe:
+                  safe = "download"
+              # Reserve room for archive extensions and volume suffixes.
+              if len(safe) > 180:
+                  safe = safe[:160] + "_" + safe[-19:]
+              p = Path(safe)
+              candidate = safe
+              i = 1
+              while candidate.lower() in used:
+                  candidate = f"{p.stem}-{i}{p.suffix}"
+                  i += 1
+              used.add(candidate.lower())
+              return candidate
+
+          # Move ordinary files first to avoid name collisions with split archives.
+          large = []
+          for p in files:
+              if p.stat().st_size >= limit:
+                  large.append(p)
+              else:
+                  shutil.move(str(p), str(assets / unique_name(p.name)))
+
+          for p in large:
+              base = unique_name(p.name + ".7z")
+              while any(x.startswith(base.lower() + ".") for x in used):
+                  base = unique_name(base + "-split.7z")
+              subprocess.run(
+                  ["7z", "a", "-t7z", "-mx=1", "-v1900m",
+                   str(assets / base), "--", p.name],
+                  cwd=downloads, check=True
+              )
+              parts = sorted(assets.glob(base + ".*"))
+              if not parts:
+                  raise SystemExit("7z did not produce any volumes")
+              for part in parts:
+                  used.add(part.name.lower())
+              p.unlink()
+
+          result = sorted(assets.iterdir())
+          if not result or len(result) > 1000:
+              raise SystemExit("Invalid number of Release assets")
+          for p in result:
+              if not p.is_file() or p.stat().st_size >= limit:
+                  raise SystemExit(f"Invalid Release asset: {p.name}")
+              print(f"{p.name}: {p.stat().st_size} bytes")
+          PY
+
+      - name: Create and publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="download-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          shopt -s nullglob
+          assets=("$RUNNER_TEMP/assets/"*)
+          gh release create "$tag" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Download ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --notes "Downloaded using aria2. For split 7z archives, download all volumes and extract the .001 file." \
+            --draft
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url --jq '.url' >> "$GITHUB_STEP_SUMMARY"
