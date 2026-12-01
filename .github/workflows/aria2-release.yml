@@ -1,6 +1,9 @@
 name: Aria2 download to Release
 
 on:
+  push:
+    branches: [main]
+    paths: ['down.txt']
   workflow_dispatch:
     inputs:
       url:
